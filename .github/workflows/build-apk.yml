@@ -1,0 +1,136 @@
+name: Strike Protocol APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Download project
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Extract game
+        run: |
+          unzip -o strike-protocol-source.zip -d game
+          cd game
+          echo "Project files:"
+          ls -la
+          find src android public -type f
+          test -f package.json
+          test -f android/build.sh
+          test -f android/MainActivity.java
+          test -f android/AndroidManifest.xml
+          test -f index.html
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android tools
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Install game dependencies
+        working-directory: game
+        run: |
+          npm ci
+
+      - name: Check and configure Vite
+        working-directory: game
+        run: |
+          if ! compgen -G "vite.config.*" > /dev/null; then
+            echo "Creating single-file configuration"
+            cat > vite.config.mjs <<'EOF'
+          import { defineConfig } from 'vite'
+          import { viteSingleFile } from 'vite-plugin-singlefile'
+
+          export default defineConfig({
+            base: './',
+            plugins: [viteSingleFile()],
+            build: {
+              outDir: 'dist',
+              emptyOutDir: true,
+              cssCodeSplit: false,
+              assetsInlineLimit: 100000000,
+              target: 'es2020'
+            }
+          })
+          EOF
+          else
+            echo "Existing Vite configuration found"
+            ls -l vite.config.*
+          fi
+
+      - name: Prepare Android build
+        working-directory: game
+        run: |
+          sed -i 's/\r$//' android/build.sh
+          python3 - <<'PY'
+          from pathlib import Path
+
+          file = Path("android/build.sh")
+          text = file.read_text()
+
+          old = 'cp dist/index.html dist/*.jpg dist/NOTICE.txt "$TMP/assets/"'
+          new = 'test -s dist/index.html\ncp -a dist/. "$TMP/assets/"'
+
+          if old in text:
+              text = text.replace(old, new)
+              print("Asset copying corrected")
+          else:
+              print("Original copy command not found")
+
+          file.write_text(text)
+          PY
+          chmod +x android/build.sh
+
+      - name: Check TypeScript
+        working-directory: game
+        run: |
+          npx tsc --noEmit
+
+      - name: Build and sign APK
+        working-directory: game
+        run: |
+          bash android/build.sh
+
+      - name: Verify APK
+        working-directory: game
+        run: |
+          APK="public/STRIKE-PROTOCOL.apk"
+          test -s "$APK"
+          ls -lh "$APK"
+          unzip -t "$APK"
+          unzip -p "$APK" assets/index.html > verified-index.html
+          test -s verified-index.html
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
+          echo "APK successfully verified"
+
+      - name: Upload Strike Protocol APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Strike-Protocol-Android
+          path: game/public/STRIKE-PROTOCOL.apk
+          if-no-files-found: error
+          retention-days: 30
